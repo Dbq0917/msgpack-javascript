@@ -30,3 +30,30 @@ export function getUint64(view: DataView, offset: number): number {
   const low = view.getUint32(offset + 4);
   return high * 0x1_0000_0000 + low;
 }
+
+export function getInt64Lossless(view: DataView, offset: number): number | bigint {
+  const high = view.getInt32(offset);
+  const low = view.getUint32(offset + 4);
+
+  // Safe signed integers occupy [-2^53 + 1, 2^53 - 1]. The boundary value
+  // -2^53 has high === -0x200000 and low === 0; -2^53 + 1 has low === 1.
+  const isSafeRange =
+    high >= -0x200000 &&
+    high <= 0x1fffff &&
+    !(high === -0x200000 && low === 0);
+
+  if (isSafeRange) {
+    return high * 0x1_0000_0000 + low;
+  }
+  return view.getBigInt64(offset);
+}
+
+export function getUint64Lossless(view: DataView, offset: number): number | bigint {
+  const high = view.getUint32(offset);
+  const low = view.getUint32(offset + 4);
+
+  if (high <= 0x1fffff) {
+    return high * 0x1_0000_0000 + low;
+  }
+  return view.getBigUint64(offset);
+}

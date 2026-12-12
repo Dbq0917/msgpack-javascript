@@ -362,17 +362,11 @@ const decoded = decode(encoded, { extensionCodec, context });
 
 ### Handling BigInt with ExtensionCodec
 
-This library does not handle BigInt by default, but you have two options to handle it:
+By default, `encode` accepts `bigint` and uses the shortest compact integer format for values in the JavaScript safe-integer range, and canonical Int64/Uint64 for larger values within the 64-bit range. When decoding Int64/Uint64, values in the safe-integer range are returned as `number`; larger values are returned as `bigint`, so IDs and other integers retain every digit.
 
-* Set `useBigInt64: true` to map bigint to MessagePack's int64/uint64
-* Define a custom `ExtensionCodec` to map bigint to a MessagePack's extension type
+Set `useBigInt64: true` when you want the fixed 64-bit wire format and `bigint` decode results for every Int64/Uint64 value. Small bigints then use 8 payload bytes even when a compact format would be shorter.
 
-`useBigInt64: true` is the simplest way to handle bigint, but it has limitations:
-
-* A bigint is encoded in 8 byte binaries even if it's a small integer
-* A bigint must be smaller than the max value of the uint64 and larger than the min value of the int64. Otherwise the behavior is undefined.
-
-So you might want to define a custom codec to handle bigint like this:
+You can also define a custom `ExtensionCodec` to map `bigint` to an application-specific extension type or string representation. With the default `useBigInt64: false`, the extension codec is tried before the built-in BigInt encoder, so the following codec still takes precedence:
 
 ```typescript
 import { deepStrictEqual } from "assert";
@@ -553,14 +547,14 @@ The default, `useBigInt64: false` is:
 | Array                 | array family         | Array                 |
 | Object                | map family           | Object (*4)           |
 | Date                  | timestamp ext family | Date (*5)             |
-| bigint                | N/A                  | N/A (*6)              |
+| bigint                | compact int / int64 / uint64 | number in safe range, otherwise bigint (*6) |
 
 * *1 Both `null` and `undefined` are mapped to `nil` (`0xC0`) type, and are decoded into `null`
 * *2 If you'd like to skip UTF-8 decoding of strings, set `rawStrings: true`. In this case, strings are decoded into `Uint8Array`.
 * *3 Any `ArrayBufferView`s including NodeJS's `Buffer` are mapped to `bin` family, and are decoded into `Uint8Array`
 * *4 In handling `Object`, it is regarded as `Record<string, unknown>` in terms of TypeScript
 * *5 MessagePack timestamps may have nanoseconds, which will lost when it is decoded into JavaScript `Date`. This behavior can be overridden by registering `-1` for the extension codec.
-* *6 bigint is not supported in `useBigInt64: false` mode, but you can define an extension codec for it.
+* *6 In the default mode, safe-range `bigint` values use the shortest integer format and decode as `number`; larger 64-bit values use Int64/Uint64 and decode as `bigint`. A custom extension codec still takes precedence for `bigint`.
 
 If you set `useBigInt64: true`, the following mapping is used:
 

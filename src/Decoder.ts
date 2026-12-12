@@ -1,8 +1,8 @@
 import { prettyByte } from "./utils/prettyByte.ts";
 import { ExtensionCodec } from "./ExtensionCodec.ts";
-import { getInt64, getUint64, UINT32_MAX } from "./utils/int.ts";
+import { getInt64, getUint64, getInt64Lossless, getUint64Lossless, UINT32_MAX } from "./utils/int.ts";
 import { utf8Decode } from "./utils/utf8.ts";
-import { ensureUint8Array } from "./utils/typedArrays.ts";
+import { detachOversizedBackingBuffer, ensureUint8Array } from "./utils/typedArrays.ts";
 import { CachedKeyDecoder } from "./CachedKeyDecoder.ts";
 import { DecodeError } from "./DecodeError.ts";
 import type { ContextOf } from "./context.ts";
@@ -18,7 +18,9 @@ export type DecoderOptions<ContextType = undefined> = Readonly<
      * Depends on ES2020's {@link DataView#getBigInt64} and
      * {@link DataView#getBigUint64}.
      *
-     * Defaults to false.
+     * Defaults to false, which decodes values in the JavaScript safe-integer
+     * range as `number` and larger 64-bit values as `bigint`, preserving
+     * every digit of order IDs and other 64-bit integers.
      */
     useBigInt64: boolean;
 
@@ -332,7 +334,9 @@ export class Decoder<ContextType = undefined> {
     }
   }
 
-  public *decodeMulti(buffer: ArrayLike<number> | ArrayBufferView | ArrayBufferLike): Generator<unknown, void, unknown> {
+  public *decodeMulti(
+    buffer: ArrayLike<number> | ArrayBufferView | ArrayBufferLike,
+  ): Generator<unknown, void, unknown> {
     if (this.entered) {
       const instance = this.clone();
       yield* instance.decodeMulti(buffer);
@@ -353,7 +357,9 @@ export class Decoder<ContextType = undefined> {
     }
   }
 
-  public async decodeAsync(stream: AsyncIterable<ArrayLike<number> | ArrayBufferView | ArrayBufferLike>): Promise<unknown> {
+  public async decodeAsync(
+    stream: AsyncIterable<ArrayLike<number> | ArrayBufferView | ArrayBufferLike>,
+  ): Promise<unknown> {
     if (this.entered) {
       const instance = this.clone();
       return instance.decodeAsync(stream);
@@ -406,11 +412,16 @@ export class Decoder<ContextType = undefined> {
     return this.decodeMultiAsync(stream, true);
   }
 
-  public decodeStream(stream: AsyncIterable<ArrayLike<number> | ArrayBufferView | ArrayBufferLike>): AsyncGenerator<unknown, void, unknown> {
+  public decodeStream(
+    stream: AsyncIterable<ArrayLike<number> | ArrayBufferView | ArrayBufferLike>,
+  ): AsyncGenerator<unknown, void, unknown> {
     return this.decodeMultiAsync(stream, false);
   }
 
-  private async *decodeMultiAsync(stream: AsyncIterable<ArrayLike<number> | ArrayBufferView | ArrayBufferLike>, isArray: boolean): AsyncGenerator<unknown, void, unknown> {
+  private async *decodeMultiAsync(
+    stream: AsyncIterable<ArrayLike<number> | ArrayBufferView | ArrayBufferLike>,
+    isArray: boolean,
+  ): AsyncGenerator<unknown, void, unknown> {
     if (this.entered) {
       const instance = this.clone();
       yield* instance.decodeMultiAsync(stream, isArray);
@@ -422,6 +433,7 @@ export class Decoder<ContextType = undefined> {
 
       let isArrayHeaderRequired = isArray;
       let arrayItemsLeft = -1;
+      let arrayFinished = false;
 
       for await (const buffer of stream) {
         if (isArray && arrayItemsLeft === 0) {
@@ -431,16 +443,31 @@ export class Decoder<ContextType = undefined> {
         this.appendBuffer(buffer);
 
         if (isArrayHeaderRequired) {
-          arrayItemsLeft = this.readArraySize();
-          isArrayHeaderRequired = false;
-          this.complete();
+          try {
+            arrayItemsLeft = this.readArraySize();
+            isArrayHeaderRequired = false;
+            this.complete();
+          } catch (e) {
+            if (!(e instanceof RangeError)) {
+              throw e;
+            }
+            // The array header can be split across chunks. Keep the partially
+            // read head/size and retry with the next buffered chunk.
+            this.totalPos += this.pos;
+            continue;
+          }
         }
 
         try {
           while (true) {
-            yield this.doDecodeSync();
-            if (--arrayItemsLeft === 0) {
-              break;
+            const value = this.doDecodeSync();
+            yield value;
+            if (isArray) {
+              arrayItemsLeft -= 1;
+              if (arrayItemsLeft === 0) {
+                arrayFinished = true;
+                break;
+              }
             }
           }
         } catch (e) {
@@ -449,7 +476,20 @@ export class Decoder<ContextType = undefined> {
           }
           // fallthrough
         }
+
+        if (arrayFinished && this.hasRemaining(1)) {
+          throw this.createExtraByteError(this.totalPos + this.pos);
+        }
         this.totalPos += this.pos;
+      }
+
+      if (isArray && (isArrayHeaderRequired || arrayItemsLeft > 0)) {
+        throw new RangeError(`Insufficient data in parsing array at ${this.totalPos}`);
+      }
+      if (!isArray && (this.headByte !== HEAD_BYTE_REQUIRED || this.stack.length > 0)) {
+        throw new RangeError(
+          `Insufficient data in parsing ${prettyByte(this.headByte)} at ${this.totalPos} (${this.pos} in the current buffer)`,
+        );
       }
     } finally {
       this.entered = false;
@@ -522,7 +562,7 @@ export class Decoder<ContextType = undefined> {
         if (this.useBigInt64) {
           object = this.readU64AsBigInt();
         } else {
-          object = this.readU64();
+          object = this.readU64Lossless();
         }
       } else if (headByte === 0xd0) {
         // int 8
@@ -538,7 +578,7 @@ export class Decoder<ContextType = undefined> {
         if (this.useBigInt64) {
           object = this.readI64AsBigInt();
         } else {
-          object = this.readI64();
+          object = this.readI64Lossless();
         }
       } else if (headByte === 0xd9) {
         // str 8
@@ -781,7 +821,7 @@ export class Decoder<ContextType = undefined> {
     const offset = this.pos + headOffset;
     const object = this.bytes.subarray(offset, offset + byteLength);
     this.pos += headOffset + byteLength;
-    return object;
+    return detachOversizedBackingBuffer(object);
   }
 
   private decodeExtension(size: number, headOffset: number): unknown {
@@ -789,8 +829,15 @@ export class Decoder<ContextType = undefined> {
       throw new DecodeError(`Max length exceeded: ext length (${size}) > maxExtLength (${this.maxExtLength})`);
     }
 
+    if (!this.hasRemaining(headOffset + 1 + size)) {
+      throw MORE_DATA;
+    }
+
     const extType = this.view.getInt8(this.pos + headOffset);
-    const data = this.decodeBinary(size, headOffset + 1 /* extType */);
+    // Extension codecs may rely on zero-copy views and alignment, so keep the
+    // original view here; the default unknown-extension path detaches it.
+    const data = this.bytes.subarray(this.pos + headOffset + 1, this.pos + headOffset + 1 + size);
+    this.pos += headOffset + 1 + size;
     return this.extensionCodec.decode(data, extType, this.context);
   }
 
@@ -848,8 +895,20 @@ export class Decoder<ContextType = undefined> {
     return value;
   }
 
+  private readU64Lossless(): number | bigint {
+    const value = getUint64Lossless(this.view, this.pos);
+    this.pos += 8;
+    return value;
+  }
+
   private readI64(): number {
     const value = getInt64(this.view, this.pos);
+    this.pos += 8;
+    return value;
+  }
+
+  private readI64Lossless(): number | bigint {
+    const value = getInt64Lossless(this.view, this.pos);
     this.pos += 8;
     return value;
   }

@@ -2,6 +2,7 @@
 
 import { ExtData } from "./ExtData.ts";
 import { timestampExtension } from "./timestamp.ts";
+import { detachOversizedBackingBuffer } from "./utils/typedArrays.ts";
 
 export type ExtensionDecoderType<ContextType> = (
   data: Uint8Array,
@@ -101,7 +102,7 @@ export class ExtensionCodec<ContextType = undefined> implements ExtensionCodecTy
       return decodeExt(data, type, context);
     } else {
       // decode() does not fail, returns ExtData instead.
-      return new ExtData(type, data);
+      return new ExtData(type, detachOversizedBackingBuffer(data));
     }
   }
 }

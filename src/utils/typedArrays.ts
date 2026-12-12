@@ -18,3 +18,15 @@ export function ensureUint8Array(
     return Uint8Array.from(buffer);
   }
 }
+
+/**
+ * Returns a copy when a small typed-array view keeps a much larger backing
+ * buffer alive. Large views are returned unchanged to preserve zero-copy
+ * decoding for genuinely large binaries.
+ */
+export function detachOversizedBackingBuffer(bytes: Uint8Array<ArrayBufferLike>): Uint8Array<ArrayBufferLike> {
+  if (bytes.byteLength === 0 || bytes.buffer.byteLength <= bytes.byteLength * 4) {
+    return bytes;
+  }
+  return bytes.slice();
+}

@@ -19,7 +19,9 @@ export type EncoderOptions<ContextType = undefined> = Partial<
      * Depends on ES2020's {@link DataView#setBigInt64} and
      * {@link DataView#setBigUint64}.
      *
-     * Defaults to false.
+     * Defaults to false, which encodes safe-range bigints with the shortest
+     * integer format and larger bigints as canonical Int64/Uint64. Set this
+     * to true to always use the fixed 64-bit format.
      */
     useBigInt64: boolean;
 
@@ -302,6 +304,27 @@ export class Encoder<ContextType = undefined> {
     }
   }
 
+  private encodeBigIntCompact(object: bigint): void {
+    if (object >= BigInt(0)) {
+      if (object <= BigInt(Number.MAX_SAFE_INTEGER)) {
+        this.encodeNumber(Number(object));
+      } else if (object <= 0xffffffffffffffffn) {
+        this.encodeBigInt64(object);
+      } else {
+        throw new Error(`BigInt value is out of uint64 range: ${object}`);
+      }
+      return;
+    }
+
+    if (object >= BigInt(Number.MIN_SAFE_INTEGER)) {
+      this.encodeNumber(Number(object));
+    } else if (object >= -0x8000000000000000n) {
+      this.encodeBigInt64(object);
+    } else {
+      throw new Error(`BigInt value is out of int64 range: ${object}`);
+    }
+  }
+
   private writeStringHeader(byteLength: number) {
     if (byteLength < 32) {
       // fixstr
@@ -342,6 +365,8 @@ export class Encoder<ContextType = undefined> {
       this.encodeArray(object, depth);
     } else if (ArrayBuffer.isView(object)) {
       this.encodeBinary(object);
+    } else if (typeof object === "bigint") {
+      this.encodeBigIntCompact(object);
     } else if (typeof object === "object") {
       this.encodeMap(object as Record<string, unknown>, depth);
     } else {
